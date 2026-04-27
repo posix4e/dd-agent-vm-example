@@ -1,0 +1,82 @@
+name: Deploy a DD workload
+description: >-
+  One-step wrapper around devopsdefender/dd's dd-deploy: bake a
+  workload.json.tmpl from the caller repo, then POST it to a running
+  agent. Hides the dd checkout, the envsubst+jq bake dance, and the
+  composite-action plumbing so caller workflows can stay ~10 lines.
+
+inputs:
+  workload-tmpl:
+    description: 'Path to the workload .json.tmpl in the caller repo (e.g. workload.json.tmpl)'
+    required: true
+  cp-url:
+    description: 'Control-plane URL (e.g. https://app.devopsdefender.com)'
+    required: true
+  vm-name:
+    description: 'Target agent vm_name as reported on /api/agents (e.g. dd-local-prod)'
+    required: true
+  app-name:
+    description: 'Optional: assert the baked manifest .app_name equals this value before deploying. Catches missing-secret bakes.'
+    required: false
+    default: ''
+  wait-for-deployment-seconds:
+    description: 'Seconds to poll the agent /health waiting for the app to appear. Forwarded to dd-deploy.'
+    required: false
+    default: '180'
+  dd-ref:
+    description: 'Git ref of devopsdefender/dd to check out for dd-deploy. Defaults to main.'
+    required: false
+    default: 'main'
+
+outputs:
+  agent-host:
+    description: 'Hostname the workload was deployed to'
+    value: ${{ steps.deploy.outputs.agent-host }}
+  app-name:
+    description: 'app_name parsed from the workload JSON'
+    value: ${{ steps.deploy.outputs.app-name }}
+
+runs:
+  using: composite
+  steps:
+    - name: Checkout devopsdefender/dd (for dd-deploy composite)
+      uses: actions/checkout@v4
+      with:
+        repository: devopsdefender/dd
+        ref: ${{ inputs.dd-ref }}
+        path: .dd-deploy-src
+
+    - name: Bake workload manifest
+      shell: bash
+      env:
+        WORKLOAD_TMPL: ${{ inputs.workload-tmpl }}
+        EXPECTED_APP_NAME: ${{ inputs.app-name }}
+      run: |
+        set -euo pipefail
+        # Same bake idiom as dd's apps/_infra/local-agents.sh:bake() —
+        # restrict envsubst to the ${VAR} refs that actually appear in
+        # the template (so any literal $shell_var inside cmd strings
+        # survives), then jq-filter empty `KEY=` env entries (an unset
+        # secret would otherwise become `KEY=` and silently look
+        # "configured" to the binary).
+        vars=$(grep -oE '\$\{[A-Z_][A-Z0-9_]*\}' "$WORKLOAD_TMPL" | sort -u | tr -d '\n')
+        envsubst "$vars" < "$WORKLOAD_TMPL" \
+          | jq -c 'if .env then .env |= map(select(test("^[^=]+=.+"))) else . end' \
+          > /tmp/workload.json
+        if [ -n "$EXPECTED_APP_NAME" ]; then
+          jq -e --arg name "$EXPECTED_APP_NAME" '.app_name == $name' /tmp/workload.json > /dev/null
+        fi
+
+    - name: Deploy
+      id: deploy
+      uses: ./.dd-deploy-src/.github/actions/dd-deploy
+      with:
+        cp-url: ${{ inputs.cp-url }}
+        vm-name: ${{ inputs.vm-name }}
+        workload: /tmp/workload.json
+        wait-for-deployment-seconds: ${{ inputs.wait-for-deployment-seconds }}
+
+    - name: Cleanup
+      if: always()
+      shell: bash
+      run: rm -rf .dd-deploy-src /tmp/workload.json
