@@ -35,17 +35,16 @@ steps:
 | `vm-name` | yes | — | Target agent's `vm_name` as listed on `/api/agents` |
 | `app-name` | no | `""` | If set, assert baked `.app_name` equals this value |
 | `wait-for-deployment-seconds` | no | `180` | Forwarded to `dd-deploy` |
-| `dd-ref` | no | `main` | Git ref of `devopsdefender/dd` to fetch for `dd-deploy` |
+
+The underlying `devopsdefender/dd/.github/actions/dd-deploy` is pinned to `@main`. Composite actions cannot interpolate expressions in `uses:` refs, so this pin is hardcoded — bump the wrapper version intentionally if `dd`'s contract changes.
 
 ## How it works
 
-1. Checks out `devopsdefender/dd@<dd-ref>` into `.dd-deploy-src/`.
-2. Renders the caller's `workload.json.tmpl` with restricted `envsubst`
+1. Renders the caller's `workload.json.tmpl` with restricted `envsubst`
    (only `${ALL_CAPS}` refs that appear in the template), then jq-filters
    any `KEY=` entries from `.env` so a missing secret becomes a missing
    key rather than a poison empty string.
-3. Calls `./.dd-deploy-src/.github/actions/dd-deploy` with the baked JSON.
-4. Cleans up the dd checkout and `/tmp/workload.json`.
+2. Calls `devopsdefender/dd/.github/actions/dd-deploy@main` with the baked JSON.
 
 ## Caller responsibilities
 
