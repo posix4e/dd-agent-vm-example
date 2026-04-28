@@ -24,6 +24,39 @@ virsh console dd-local-agent   # watch boot, Ctrl-] to exit
 
 The script defines the domain but does **not** start it — `virsh start` and `virsh shutdown` are operator decisions.
 
+### Who's allowed to deploy to this agent (`--owner`)
+
+The agent's GitHub OIDC verifier accepts deploy / exec / logs requests from one of three principal kinds:
+
+| `--owner` value | Kind | Who it admits |
+|---|---|---|
+| `<login>` (no `/`, resolves to `User`) | `user` | any repo under that user's namespace |
+| `<login>` (no `/`, resolves to `Organization`) | `org` | any repo under that org |
+| `<owner>/<repo>` (one `/`) | `repo` | only that exact repository |
+
+The script resolves `--owner` to a numeric GitHub ID via `gh api` at provision time and bakes both `EE_OWNER` and `EE_OWNER_ID` into the agent's config.iso. Pinning the ID defeats login-squat attacks: a deleted login that's later re-registered will issue tokens with a different numeric ID and be rejected.
+
+If `--owner` is omitted, the script defaults to the gh-authed user (`gh api user -q .login`) — the friendliest default for a fork-and-go example.
+
+```bash
+# Default — agent owned by you (gh-authed user)
+./scripts/provision-vm.sh --cp-url … --name agent
+
+# Owned by a specific GitHub user
+./scripts/provision-vm.sh --cp-url … --name agent --owner alice
+
+# Owned by an org
+./scripts/provision-vm.sh --cp-url … --name agent --owner my-org
+
+# Locked to one specific repo
+./scripts/provision-vm.sh --cp-url … --name agent --owner alice/my-workload
+```
+
+**Dashboard caveat.** Cloudflare Access can gate the agent's web dashboard on GitHub *organization membership* but has no equivalent rule for "specific GitHub user login" or "specific repository." Consequently:
+
+- `kind=org` — dashboard admits anyone in that org plus the admin email.
+- `kind=user` and `kind=repo` — dashboard admits the admin email only. The OIDC verifier on `/deploy` still works for all three kinds; it's just the human-facing dashboard that loses GitHub-side membership for non-org owners.
+
 ## Deploy a workload to the agent
 
 In your workload repo's `.github/workflows/deploy.yml`:
