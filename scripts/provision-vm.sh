@@ -25,11 +25,13 @@ set -euo pipefail
 
 CP_URL=""
 NAME="agent"
+OWNER=""
 DRY_RUN="${DRY_RUN:-no}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --cp-url)   CP_URL="$2"; shift 2 ;;
     --name)     NAME="$2"; shift 2 ;;
+    --owner)    OWNER="$2"; shift 2 ;;
     --dry-run)  DRY_RUN=yes; shift ;;
     -h|--help)
       sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
@@ -46,6 +48,59 @@ done
 : "${DD_ITA_API_KEY:?set DD_ITA_API_KEY (non-empty)}"
 DD_REPO_PATH="${DD_REPO_PATH:-$HOME/src/dd}"
 DD_RELEASE_TAG="${DD_RELEASE_TAG:-latest}"
+
+# ── resolve --owner to (name, numeric-id, kind) ────────────────────────
+#
+# The agent's OIDC verifier matches an incoming GitHub Actions token's
+# claims against (EE_OWNER, EE_OWNER_ID, EE_OWNER_KIND) baked into
+# agent.env. See devopsdefender/dd's `gh_oidc::Principal::matches`:
+#
+#   kind=user|org → claim.repository_owner == EE_OWNER and
+#                   claim.repository_owner_id == EE_OWNER_ID
+#   kind=repo     → claim.repository == EE_OWNER (an "owner/repo" path)
+#                   and claim.repository_id == EE_OWNER_ID
+#
+# kind=user vs kind=org is textually identical at the verifier; the
+# kind is needed because dd's CloudFlare Access policy (cf.rs) installs
+# a `github-organization` rule only for kind=org. user/repo dashboards
+# fall back to admin-email-only access.
+#
+# Pinning the numeric ID defeats name-squat: a deleted login that's
+# later re-registered will issue tokens with a different numeric ID
+# and be rejected.
+#
+# Default when --owner is omitted: the gh-authed user. Most operators
+# forking this fork-and-go example want their agent owned by themselves.
+
+if [ -z "$OWNER" ]; then
+  OWNER=$(gh api user -q .login 2>/dev/null) || {
+    echo "no --owner given and 'gh api user' failed (run 'gh auth login' or pass --owner)" >&2
+    exit 2
+  }
+  echo "  no --owner given; defaulted to gh-authed user: $OWNER"
+fi
+
+if [[ "$OWNER" == */* ]]; then
+  OWNER_ID=$(gh api "repos/$OWNER" -q .id 2>/dev/null) || {
+    echo "--owner '$OWNER' (looks like a repo, contains '/') did not resolve via 'gh api repos/$OWNER'" >&2
+    exit 2
+  }
+  OWNER_KIND=repo
+else
+  read -r OWNER_ID GH_TYPE < <(
+    gh api "users/$OWNER" -q '"\(.id) \(.type)"' 2>/dev/null
+  ) || {
+    echo "--owner '$OWNER' did not resolve via 'gh api users/$OWNER'" >&2
+    exit 2
+  }
+  case "$GH_TYPE" in
+    User)         OWNER_KIND=user ;;
+    Organization) OWNER_KIND=org ;;
+    *) echo "unexpected gh api type: $GH_TYPE" >&2; exit 2 ;;
+  esac
+  unset GH_TYPE
+fi
+echo "  owner: $OWNER (kind=$OWNER_KIND, id=$OWNER_ID)"
 
 [ -d "$DD_REPO_PATH/apps/_infra" ] || {
   echo "DD_REPO_PATH=$DD_REPO_PATH does not look like a dd checkout (no apps/_infra)" >&2
@@ -117,11 +172,16 @@ build_config_iso() {
       DD_VM_NAME="dd-local-$NAME" \
       DD_EXTRA_INGRESS="$extra_ingress" \
       DD_RELEASE_TAG="$DD_RELEASE_TAG" \
+      DD_OWNER="$OWNER" \
+      DD_OWNER_ID="$OWNER_ID" \
+      DD_OWNER_KIND="$OWNER_KIND" \
       bake "$DD_REPO_PATH/apps/dd-agent/workload.json.tmpl"
   } | jq -cs '.')
 
   {
-    echo "EE_OWNER=devopsdefender"
+    echo "EE_OWNER=$OWNER"
+    echo "EE_OWNER_ID=$OWNER_ID"
+    echo "EE_OWNER_KIND=$OWNER_KIND"
     echo "EE_BOOT_WORKLOADS=$workloads"
     echo "EE_CAPTURE_SOCKET=/run/ee/capture.sock"
   } > "$tmp/agent.env"
